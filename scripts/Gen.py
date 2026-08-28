@@ -472,6 +472,9 @@ def main():
         for file in checkpoint_files:
             if file.split('.')[-2] == best_checkpoint:
                 best_checkpoint_path = os.path.join(os.getcwd(), file)
+
+                # Hardcode to test later epochs
+                best_checkpoint_path = os.path.join(os.getcwd(), "TL_reinvent.model.40.chkpt")
                 print(f"Best checkpoint path: {best_checkpoint_path}")
                 break
 
