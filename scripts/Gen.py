@@ -33,7 +33,7 @@ modules = "module load StdEnv/2023 openbabel/3.1.1 gcc/12.3 cmake cuda/12.6 pyth
 
 def molecule_features(smiles: str) -> dict | None:
     """
-    Given a SMILES string extract molecualr features
+    Given a SMILES string extract molecular features
     Param: smiles string
     Output: dictionary of molecular features
     """
@@ -42,13 +42,12 @@ def molecule_features(smiles: str) -> dict | None:
         return None
     return {
         "MolecularWeight":  rdMolDescriptors.CalcExactMolWt(mol),
+        "SlogP":            rdMolDescriptors.CalcCrippenDescriptors(mol)[0],
         "TPSA":             rdMolDescriptors.CalcTPSA(mol),
+        "NumRotBond":       rdMolDescriptors.CalcNumRotatableBonds(mol),
         "HBondAcceptors":   rdMolDescriptors.CalcNumHBA(mol),
         "HBondDonors":      rdMolDescriptors.CalcNumHBD(mol),
-        "NumRotBond":       rdMolDescriptors.CalcNumRotatableBonds(mol),
-        "NumRings":         rdMolDescriptors.CalcNumRings(mol),
-        "NumAromaticRings": rdMolDescriptors.CalcNumAromaticRings(mol),
-        "SlogP":            rdMolDescriptors.CalcCrippenDescriptors(mol)[0],
+        "NumAromaticRings": rdMolDescriptors.CalcNumAromaticRings(mol), 
     }
 
 # ── Scoring Components ────────────────────────────────────────────────
@@ -174,7 +173,7 @@ def num_rot_bond_component(weight=0.2, low=0, high=10):
         }
     }
  
- 
+
 def hbond_acceptors_component(weight=0.15, low=8, high=10):
     """Lipinski HB acceptor count."""
     return {
@@ -254,20 +253,20 @@ def sa_score_component(weight=0.4):
     """Synthetic accessibility score - lower is easier to synthesize."""
     return {"SAScore": {"endpoint": [{"name": "SA score", "weight": weight}]}}
 
-def build_gen_scoring_components():
+def build_gen_scoring_components(avgs = list, tight = int):
     """Scoring profile for the RL_gen (final generative) stage: tighter
     drug-likeness / Lipinski-style filters plus synthetic accessibility,
     since these molecules are candidates for actual synthesis and testing."""
     return [
         custom_alerts_component(weight=0.7),
         qed_component(weight=0.4),
-        molecular_weight_component(weight=0.3, low=200.0, high=500.0),
-        slogp_component(weight=0.25, low=1, high=4),
-        tpsa_component(weight=0.25),
-        num_rot_bond_component(weight=0.2),
-        hbond_acceptors_component(weight=0.15),
-        hbond_donors_component(weight=0.15),
-        num_aromatic_rings_component(weight=0.15),
+        molecular_weight_component(weight=0.3, low=(avgs[0] * (1 - tight)), high=(avgs[0] * (1 + tight))),
+        slogp_component(weight=0.25, low=(avgs[1] * (1 - tight)), high=(avgs[1] * (1 + tight))),
+        tpsa_component(weight=0.25, low = (avgs[2] * (1 - tight)), high = (avgs[2] * (1 + tight))),
+        num_rot_bond_component(weight=0.2, low = int(avgs[3] * (1 - tight)), high = int(avgs[3] * (1 + tight))),
+        hbond_acceptors_component(weight=0.15, low = int(avgs[4] * (1 - tight)), high = int(avgs[4] * (1 + tight))),
+        hbond_donors_component(weight=0.15, low = int(avgs[5] * (1 - tight)), high = int(avgs[5] * (1 + tight))),
+        num_aromatic_rings_component(weight=0.15, low = int(avgs[6] * (1 - tight)), high = int(avgs[6] * (1 + tight))),
         sa_score_component(weight=0.4),
     ]
 
@@ -357,16 +356,12 @@ def main():
                 "[#8][#8]",
                 "[#6;+]",
                 "[#16][#16]",
-                "[#7;!n][S;!$(S(=O)=O)]",
                 "[#7;!n][#7;!n]",
                 "C#C",
                 "C(=[O,S])[O,S]",
-                "[#7;!n][C;!$(C(=[O,N])[N,O])][#16;!s]",
                 "[#7;!n][C;!$(C(=[O,N])[N,O])][#7;!n]",
                 "[#7;!n][C;!$(C(=[O,N])[N,O])][#8;!o]",
-                "[#8;!o][C;!$(C(=[O,N])[N,O])][#16;!s]",
                 "[#8;!o][C;!$(C(=[O,N])[N,O])][#8;!o]",
-                "[#16;!s][C;!$(C(=[O,N])[N,O])][#16;!s]"
             ]
 
             [[stage.scoring.component]]
@@ -458,6 +453,8 @@ def main():
             tf.write(stage2_parameters)
 
     elif args.stage == 'RL_gen':
+        if not args.smiles_csv:
+            raise ValueError("The --smiles_csv argument is required for the RLgen stage.")
         # Find best checkpoint
         os.chdir("Stage_2_TL")
         checkpoint_files = glob.glob("*.chkpt")
@@ -481,10 +478,68 @@ def main():
         os.chdir("..")  # Move back to the main directory for RL_gen stage
         if not os.path.exists("Stage_3_RLgen"):
             os.mkdir("Stage_3_RLgen")
+        shutil.copy(args.smiles_csv, "Stage_3_RLgen/")
         shutil.copy(best_checkpoint_path, "Stage_3_RLgen/")
         shutil.copy(args.prior, "Stage_3_RLgen/")
         os.chdir("Stage_3_RLgen")
         print(f"Current working directory: {os.getcwd()}")
+        
+        df = pd.read_csv(args.smiles_csv)
+        if 'smiles' not in df.columns:
+            raise ValueError("The input CSV must contain a 'smiles' column.")
+        smiles_list = df['smiles'].dropna().tolist()
+        print(f"Extracted {len(smiles_list)} SMILES strings from {args.smiles_csv}.")
+
+        feats = []
+        for smi in smiles_list:
+            feats.append.molecule_features(smi)
+
+        mol_weight = []
+        slogp = []
+        tpsa = []
+        rot_bonds = []
+        hbond_acceptors = []
+        hbond_donors = []
+        aromatic_rings = []
+
+        for molecular_feature in feats:
+            if molecular_feature is None:
+                continue
+            for key, value in molecular_feature.items():
+                # I am a chef and this is my spaghetti :)
+                print(f"{key}: {value}")
+                if key == "MolecularWeight":
+                    mol_weight.append(value)
+                elif key == "SlogP":
+                    slogp.append(value)
+                elif key == "TPSA":
+                    tpsa.append(value)
+                elif key == "NumRotBond":
+                    rot_bonds.append(value)
+                elif key == "HBondAcceptors":
+                    hbond_acceptors.append(value)
+                elif key == "HBondDonors":
+                    hbond_donors.append(value)
+                elif key == "NumAromaticRings":
+                    aromatic_rings.append(value)
+
+        avg_mol_weight = sum(mol_weight) / len(mol_weight)
+        avg_slogp = sum(slogp) / len(slogp)
+        avg_tpsa = sum(tpsa) / len(tpsa)
+        avg_rot_bonds = sum(rot_bonds) / len(rot_bonds)
+        avg_hbond_acceptors = sum(hbond_acceptors) / len(hbond_acceptors)
+        avg_hbond_donors = sum(hbond_donors) / len(hbond_donors)
+        avg_aromatic_rings = sum(aromatic_rings) / len(aromatic_rings)
+
+        avgs = [
+            avg_mol_weight,
+            avg_slogp,
+            avg_tpsa,
+            avg_rot_bonds,
+            avg_hbond_acceptors,
+            avg_hbond_donors,
+            avg_aromatic_rings
+        ]   
 
         config = {
             "run_type": "staged_learning",
@@ -503,7 +558,7 @@ def main():
                 # TL-trained agent provides the GlpG inhibitor chemistry
                 "agent_file": best_checkpoint_path,
 
-                "batch_size": 2048,
+                "batch_size": 1024,
                 "unique_sequences": True,
                 "randomize_smiles": True,
                 "tb_isim": False,
@@ -518,7 +573,7 @@ def main():
             "stage": [
                 {
                     "max_score": 1.0,
-                    "max_steps": 5000,
+                    "max_steps": 2500,
 
                     "chkpt_file": "RL_gen.chkpt",
 
@@ -533,7 +588,10 @@ def main():
                     "scoring": {
                         "type": "geometric_mean",
 
-                        "component": build_gen_scoring_components(),
+                        "component": build_gen_scoring_components(
+                            avgs=avgs,
+                            tight=0.2
+                        ),
                     },
                 }
             ],
