@@ -5,7 +5,7 @@
 #SBATCH --gpus=h100_3g.40gb:1
 #SBATCH --mem=16G
 #SBATCH --cpus-per-task=1
-#SBATCH --time=0-03:00:00
+#SBATCH --time=0-08:00:00
 #SBATCH --account=def-aminpour
 #SBATCH --mail-type=ALL
 #SBATCH --mail-user=jaharri1@ualberta.ca
@@ -46,7 +46,7 @@ fi
 
 if [[ -e "Stage_2_TL/TL_reinvent.model.50.chkpt" ]]; then
     echo "Running REINVENT4. Stage = Reinforcement Learning"
-    python scripts/Gen.py --stage RL_gen --prior reinvent_pubchem.prior
+    python scripts/Gen.py --stage RL_gen --prior reinvent_pubchem.prior --smiles_csv GlpG.csv
     cd Stage_3_RLgen
     reinvent -l RL_gen.log RL_gen.toml
     echo "Exit code: $?"

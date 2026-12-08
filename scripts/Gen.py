@@ -15,6 +15,7 @@ for pkg in ["reinvent", "tensorboard", "mols2grid", "seaborn", "ipywidgets"]:
 
 # +
 import os
+import math
 import shutil
 import glob
 import subprocess
@@ -249,26 +250,136 @@ def num_stereo_centers_component(weight=0.4, low=0):
     }
  
  
-def sa_score_component(weight=0.4):
-    """Synthetic accessibility score - lower is easier to synthesize."""
-    return {"SAScore": {"endpoint": [{"name": "SA score", "weight": weight}]}}
+def sa_score_component(weight=0.4, low=3.0, high=6.0):
+    """Synthetic accessibility (Ertl & Schuffenhauer): 1 = easy, 10 = hard.
+    REINVENT returns the RAW value, so it must be transformed to a 0-1 reward
+    where easy -> 1. Without this transform RL would maximise the raw score,
+    i.e. reward molecules that are HARD to make."""
+    return {
+        "SAScore": {
+            "endpoint": [
+                {
+                    "name": "SA score",
+                    "weight": weight,
+                    "transform": {
+                        "type": "reverse_sigmoid",
+                        "low": low,
+                        "high": high,
+                        "k": 0.5,
+                    },
+                }
+            ]
+        }
+    }
 
-def build_gen_scoring_components(avgs = list, tight = int):
-    """Scoring profile for the RL_gen (final generative) stage: tighter
-    drug-likeness / Lipinski-style filters plus synthetic accessibility,
-    since these molecules are candidates for actual synthesis and testing."""
-    return [
-        custom_alerts_component(weight=0.7),
-        qed_component(weight=0.4),
-        molecular_weight_component(weight=0.3, low=(avgs[0] * (1 - tight)), high=(avgs[0] * (1 + tight))),
-        slogp_component(weight=0.25, low=(avgs[1] * (1 - tight)), high=(avgs[1] * (1 + tight))),
-        tpsa_component(weight=0.25, low = (avgs[2] * (1 - tight)), high = (avgs[2] * (1 + tight))),
-        num_rot_bond_component(weight=0.2, low = int(avgs[3] * (1 - tight)), high = int(avgs[3] * (1 + tight))),
-        hbond_acceptors_component(weight=0.15, low = int(avgs[4] * (1 - tight)), high = int(avgs[4] * (1 + tight))),
-        hbond_donors_component(weight=0.15, low = int(avgs[5] * (1 - tight)), high = int(avgs[5] * (1 + tight))),
-        num_aromatic_rings_component(weight=0.15, low = int(avgs[6] * (1 - tight)), high = int(avgs[6] * (1 + tight))),
-        sa_score_component(weight=0.4),
-    ]
+
+# ── Curriculum learning ────────────────────────────────────────────────────────
+# Each stage ADDS components to those of the previous stage (cumulative), so the
+# agent keeps what it learned while the objective gets harder. The same agent
+# is carried from stage to stage by REINVENT; a checkpoint is written per stage.
+#
+# IMPORTANT (REINVENT4 termination logic):
+#   * A stage ends early once the mean batch score >= max_score (after min_steps).
+#   * If a stage hits max_steps instead, REINVENT terminates ALL remaining stages.
+#   So the max_score of every gated stage must be reachable, and max_steps generous.
+#   The last stage uses max_score = 1.0 (unreachable) so it simply runs to max_steps;
+#   the "Terminating all stages" warning at the end of that stage is harmless.
+#
+# 'tight' is the +/- fractional window around the GlpG-inhibitor average for every
+# windowed property. It shrinks stage by stage (loose -> tight).
+
+BASE_WEIGHTS = {
+    "alerts": 0.7, "qed": 0.4, "stereo": 0.4, "sa": 0.4,
+    "mw": 0.3, "slogp": 0.25, "tpsa": 0.25,
+    "rotb": 0.2, "hba": 0.15, "hbd": 0.15, "arom": 0.15,
+}
+
+CURRICULUM = [
+    # 1: size only
+    dict(add=["mw"],                            tight=0.50, max_score=0.80, min_steps=25, max_steps=300),
+    # 2: + lipophilicity / polarity
+    dict(add=["slogp", "tpsa"],                 tight=0.40, max_score=0.75, min_steps=25, max_steps=300),
+    # 3: + counts (Lipinski/Veber-style)
+    dict(add=["hba", "hbd", "rotb", "arom"],    tight=0.30, max_score=0.70, min_steps=25, max_steps=300),
+    # 4: + structural quality
+    dict(add=["alerts", "qed", "stereo"],       tight=0.25, max_score=0.65, min_steps=25, max_steps=300),
+    # 5: + synthesizability, weighted up; diversity filter only here (it would
+    #    depress the mean score and block the gated stages above)
+    dict(add=["sa"], weights={"sa": 1.0},       tight=0.20, max_score=1.00, min_steps=50, max_steps=500,
+         diversity=True),
+]
+
+
+def _window(avg, tight, integer=False):
+    """(low, high) = avg * (1 -/+ tight). Integer features are widened outward
+    (floor/ceil) so low and high never collapse onto the same value."""
+    low, high = avg * (1 - tight), avg * (1 + tight)
+    if integer:
+        return math.floor(low), math.ceil(high)
+    return low, high
+
+
+def build_component(key, avgs, tight, weight):
+    """Build one scoring component by short name. avgs = [MW, SlogP, TPSA,
+    RotBond, HBA, HBD, AromRings] averaged over the known GlpG inhibitors."""
+    mw, slogp, tpsa, rotb, hba, hbd, arom = avgs
+    if key == "mw":
+        lo, hi = _window(mw, tight);               return molecular_weight_component(weight, lo, hi)
+    if key == "slogp":
+        lo, hi = _window(slogp, tight);            return slogp_component(weight, lo, hi)
+    if key == "tpsa":
+        lo, hi = _window(tpsa, tight);             return tpsa_component(weight, lo, hi)
+    if key == "rotb":
+        lo, hi = _window(rotb, tight, True);       return num_rot_bond_component(weight, lo, hi)
+    if key == "hba":
+        lo, hi = _window(hba, tight, True);        return hbond_acceptors_component(weight, lo, hi)
+    if key == "hbd":
+        lo, hi = _window(hbd, tight, True);        return hbond_donors_component(weight, lo, hi)
+    if key == "arom":
+        lo, hi = _window(arom, tight, True);       return num_aromatic_rings_component(weight, lo, hi)
+    if key == "alerts":
+        return custom_alerts_component(weight)
+    if key == "qed":
+        return qed_component(weight)
+    if key == "stereo":
+        return num_stereo_centers_component(weight)
+    if key == "sa":
+        return sa_score_component(weight)
+    raise ValueError(f"Unknown component key: {key}")
+
+
+def build_curriculum_stages(avgs, prefix="RL_gen"):
+    """Turn CURRICULUM into the list of REINVENT [[stage]] tables."""
+    stages, active = [], []
+    for i, spec in enumerate(CURRICULUM, start=1):
+        for key in spec["add"]:
+            if key not in active:
+                active.append(key)
+        weights = {**BASE_WEIGHTS, **spec.get("weights", {})}
+
+        stage = {
+            "chkpt_file": f"{prefix}_stage{i}.chkpt",
+            "termination": "simple",
+            "max_score": spec["max_score"],
+            "min_steps": spec["min_steps"],
+            "max_steps": spec["max_steps"],
+            "scoring": {
+                "type": "geometric_mean",
+                "component": [build_component(k, avgs, spec["tight"], weights[k]) for k in active],
+            },
+        }
+        if spec.get("diversity"):
+            stage["diversity_filter"] = {
+                "type": "ScaffoldSimilarity",
+                "bucket_size": 100,
+                "minscore": 0.7,
+                "minsimilarity": 0.3,
+                "penalty_multiplier": 1.0,
+            }
+        stages.append(stage)
+        print(f"Curriculum stage {i}: {', '.join(active)} "
+              f"(window +/-{spec['tight']:.0%}, advance at mean score {spec['max_score']})")
+    return stages
 
 
 def main():
@@ -492,7 +603,7 @@ def main():
 
         feats = []
         for smi in smiles_list:
-            feats.append.molecule_features(smi)
+            feats.append(molecule_features(smi))
 
         mol_weight = []
         slogp = []
@@ -541,6 +652,14 @@ def main():
             avg_aromatic_rings
         ]   
 
+        print(f"Average Molecular Weight: {avg_mol_weight}")
+        print(f"Average SlogP: {avg_slogp}")
+        print(f"Average TPSA: {avg_tpsa}")
+        print(f"Average Rotatable Bonds: {avg_rot_bonds}")
+        print(f"Average Hydrogen Bond Acceptors: {avg_hbond_acceptors}")
+        print(f"Average Hydrogen Bond Donors: {avg_hbond_donors}")
+        print(f"Average Aromatic Rings: {avg_aromatic_rings}")
+
         config = {
             "run_type": "staged_learning",
             "device": "cuda:0",
@@ -558,7 +677,7 @@ def main():
                 # TL-trained agent provides the GlpG inhibitor chemistry
                 "agent_file": best_checkpoint_path,
 
-                "batch_size": 1024,
+                "batch_size": 512,
                 "unique_sequences": True,
                 "randomize_smiles": True,
                 "tb_isim": False,
@@ -570,31 +689,7 @@ def main():
                 "rate": 0.0001,
             },
 
-            "stage": [
-                {
-                    "max_score": 1.0,
-                    "max_steps": 2500,
-
-                    "chkpt_file": "RL_gen.chkpt",
-
-                    "diversity_filter": {
-                        "type": "ScaffoldSimilarity",
-                        "bucket_size": 100,
-                        "minscore": 0.7,
-                        "minsimilarity": 0.3,
-                        "penalty_multiplier": 1.0,
-                    },
-
-                    "scoring": {
-                        "type": "geometric_mean",
-
-                        "component": build_gen_scoring_components(
-                            avgs=avgs,
-                            tight=0.2
-                        ),
-                    },
-                }
-            ],
+            "stage": build_curriculum_stages(avgs),
         }
 
         with open("RL_gen.toml", "w") as f:
