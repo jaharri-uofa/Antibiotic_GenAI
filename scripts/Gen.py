@@ -305,7 +305,7 @@ CURRICULUM = [
     dict(add=["alerts", "qed", "stereo"],       tight=0.25, max_score=0.65, min_steps=25, max_steps=300),
     # 5: + synthesizability, weighted up; diversity filter only here (it would
     #    depress the mean score and block the gated stages above)
-    dict(add=["sa"], weights={"sa": 1.0},       tight=0.20, max_score=1.00, min_steps=50, max_steps=500,
+    dict(add=["sa"], weights={"sa": 1.0},       tight=0.20, max_score=1.00, min_steps=500, max_steps=2500,
          diversity=True),
 ]
 
