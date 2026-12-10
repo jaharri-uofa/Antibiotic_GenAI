@@ -298,11 +298,11 @@ CURRICULUM = [
     # 1: size only
     dict(add=["mw"],                            tight=0.50, max_score=0.80, min_steps=25, max_steps=300),
     # 2: + lipophilicity / polarity
-    dict(add=["slogp", "tpsa"],                 tight=0.40, max_score=0.75, min_steps=25, max_steps=300),
+    dict(add=["slogp", "tpsa"],                 tight=0.40, max_score=0.80, min_steps=25, max_steps=500),
     # 3: + counts (Lipinski/Veber-style)
-    dict(add=["hba", "hbd", "rotb", "arom"],    tight=0.30, max_score=0.70, min_steps=25, max_steps=300),
+    dict(add=["hba", "hbd", "rotb", "arom"],    tight=0.30, max_score=0.80, min_steps=25, max_steps=500),
     # 4: + structural quality
-    dict(add=["alerts", "qed", "stereo"],       tight=0.25, max_score=0.65, min_steps=25, max_steps=300),
+    dict(add=["alerts", "qed", "stereo"],       tight=0.25, max_score=0.80, min_steps=25, max_steps=500),
     # 5: + synthesizability, weighted up; diversity filter only here (it would
     #    depress the mean score and block the gated stages above)
     dict(add=["sa"], weights={"sa": 1.0},       tight=0.20, max_score=1.00, min_steps=500, max_steps=5000,
